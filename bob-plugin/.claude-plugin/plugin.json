@@ -1,0 +1,6 @@
+{
+  "name": "bob",
+  "version": "1.0.0",
+  "description": "Brutal-but-fair code review from a skeptical senior engineer. Adheres to DRY, YAGNI, KISS.",
+  "skills": "./skills/"
+}
