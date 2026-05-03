@@ -41,7 +41,7 @@ from libcamera import controls
 
 CAPTURE_RESOLUTION     = (2304, 1296)
 PREVIEW_RESOLUTION     = (640, 360)
-DETECTION_RESOLUTION   = (1152, 648)   # main stream at half scale → 4 tiles
+DETECTION_RESOLUTION   = (1152, 648)
 TILE_SIZE    = 640
 TILE_OVERLAP = 128                     # 20% overlap, 512px step
 
@@ -57,22 +57,25 @@ MACRO_CONTROLS = {
 }
 
 # ---------------------------------------------------------------------------
-# YOLO settings
+# Detection settings
 # ---------------------------------------------------------------------------
-YOLO_CONF = 0.15
-YOLO_IOU  = 0.5
+# Shape segmentation — proven values for 1152×648 controlled-rig captures
+MIN_CONTOUR_AREA      = 250    # px² (≈ 18 px disc)
+MAX_CONTOUR_AREA      = 16000  # px² (≈ 143 px disc)
+WATERSHED_DIST_THRESH = 4      # px — min dist from edge to count as seed center
 
-# ---------------------------------------------------------------------------
-# Shape detection settings
-# ---------------------------------------------------------------------------
-MIN_CONTOUR_AREA      = 250   # px² — scaled for 1152x648 (was 80 at 640x360)
-MAX_CONTOUR_AREA      = 16000 # px² — scaled for 1152x648 (was 5000 at 640x360)
-_SEAM_MARGIN          = 4     # px — drop YOLO boxes that touch a tile-interior edge (partial crops)
-MAX_ASPECT_RATIO      = 3.5   # drop elongated detections (tray border, shadows)
-EDGE_MARGIN_FRAC      = 0.025 # when ROI not found, skip dets within this frac of frame edges
-DEDUP_IOU_THRESH      = 0.15  # IoU above this means same seed → suppress lower-confidence box
-AXIS_RATIO_THRESH     = 0.72  # only clearly round shapes (≥0.72) are pepper; all else adulterant
-WATERSHED_DIST_THRESH = 4     # px — min dist from edge to count as seed center
+# Shape classifier — clear-cut bands; anything between defers to YOLO's class
+AXIS_RATIO_PEPPER       = 0.80
+AXIS_RATIO_ADULTERANT   = 0.65
+CIRCULARITY_PEPPER      = 0.78
+CIRCULARITY_ADULTERANT  = 0.65
+
+# YOLO
+YOLO_CONF             = 0.15
+YOLO_IOU              = 0.5
+YOLO_NMS_IOU          = 0.30  # cross-tile NMS — high enough to keep adjacent seeds
+CONTAINMENT_RATIO     = 0.40  # smaller box must be < this fraction of larger to suppress
+
 FINETUNE_MIN_SAMPLES  = 5     # corrections needed before Fine-tune button enables
 
 CLASS_COLORS = {
@@ -106,7 +109,9 @@ INACTIVE = "#555555"
 # Shape Detection Engine
 # ═══════════════════════════════════════════════════════════════════════════
 class ShapeDetectionEngine:
-    """Classifies seeds by contour shape: round=pepper, oblong=adulterant."""
+    """Locates every seed via watershed segmentation; classifies each by
+    ellipse axis ratio + circularity. Returns 'pepper', 'adulterant', or
+    'ambiguous' for crops the hybrid layer should defer to YOLO."""
 
     def detect(self, frame_bgr, **_kwargs):
         gray    = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -118,7 +123,6 @@ class ShapeDetectionEngine:
         opening = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel, iterations=1)
         sure_bg = cv2.dilate(opening, kernel, iterations=2)
 
-        # Distance transform: peaks = seed centers → 1 marker per seed
         dist = cv2.distanceTransform(opening, cv2.DIST_L2, 5)
         if dist.max() == 0:
             return []
@@ -144,27 +148,39 @@ class ShapeDetectionEngine:
                 continue
             if len(cnt) < 5:
                 continue  # fitEllipse needs ≥5 points
+            peri = cv2.arcLength(cnt, True)
+            if peri == 0:
+                continue
+            circularity = 4.0 * np.pi * area / (peri * peri)
             (_, _), (d1, d2), _ = cv2.fitEllipse(cnt)
             if max(d1, d2) == 0:
                 continue
             axis_ratio = min(d1, d2) / max(d1, d2)
             x, y, w, h = cv2.boundingRect(cnt)
-            cls_name = "pepper" if axis_ratio >= AXIS_RATIO_THRESH else "adulterant"
+
+            if axis_ratio >= AXIS_RATIO_PEPPER and circularity >= CIRCULARITY_PEPPER:
+                cls_name = "pepper"
+            elif axis_ratio <= AXIS_RATIO_ADULTERANT or circularity <= CIRCULARITY_ADULTERANT:
+                cls_name = "adulterant"
+            else:
+                cls_name = "ambiguous"
+
             detections.append({
                 "x1": x, "y1": y,
                 "x2": x + w, "y2": y + h,
                 "confidence": round(axis_ratio, 3),
-                "class_id": CLASS_IDS[cls_name],
+                "class_id": CLASS_IDS.get(cls_name, 0),
                 "class_name": cls_name,
+                "circularity": round(circularity, 3),
             })
         return detections
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# YOLO Detection Engine  (PyTorch only — thread-safe for background thread)
+# YOLO Detection Engine  (tiled detector — YOLO localizes seeds across the frame)
 # ═══════════════════════════════════════════════════════════════════════════
 class YOLODetectionEngine:
-    """Loads best.pt and runs YOLO inference for seed localization."""
+    """Loads best.pt and runs tiled YOLO inference for seed localization."""
 
     def __init__(self):
         from ultralytics import YOLO
@@ -172,10 +188,9 @@ class YOLODetectionEngine:
             raise FileNotFoundError(f"No model at {PT_MODEL_PATH}")
         self.model = YOLO(str(PT_MODEL_PATH))
         print(f"[YOLO] Loaded {PT_MODEL_PATH}")
-        # Warmup to eliminate first-frame latency spike
         dummy = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.uint8)
         self.model.predict(source=dummy, conf=YOLO_CONF, iou=YOLO_IOU,
-                           imgsz=TILE_SIZE, agnostic_nms=True, verbose=False, half=True)
+                           imgsz=TILE_SIZE, verbose=False)
         print("[YOLO] Warmup complete")
 
     def detect(self, frame_bgr):
@@ -183,9 +198,11 @@ class YOLODetectionEngine:
 
 
 def _tile_and_detect_yolo(model, frame_bgr, conf, iou):
-    """Run YOLO on overlapping tiles of frame_bgr, merge results with cross-tile NMS."""
+    """Run YOLO on overlapping tiles, merge with cross-tile NMS + soft
+    containment dedup. No edge-margin or aspect-ratio filtering — those were
+    eating real detections."""
     fh, fw = frame_bgr.shape[:2]
-    step = TILE_SIZE - TILE_OVERLAP  # 512px
+    step = TILE_SIZE - TILE_OVERLAP
 
     def _corners(total, size, s):
         pts = list(range(0, total - size + 1, s))
@@ -197,22 +214,11 @@ def _tile_and_detect_yolo(model, frame_bgr, conf, iou):
     for ty in _corners(fh, TILE_SIZE, step):
         for tx in _corners(fw, TILE_SIZE, step):
             tile = frame_bgr[ty:ty + TILE_SIZE, tx:tx + TILE_SIZE]
-            th, tw = tile.shape[:2]
             results = model.predict(source=tile, conf=conf, iou=iou,
-                                    imgsz=TILE_SIZE, agnostic_nms=True,
-                                    verbose=False, half=True)
+                                    imgsz=TILE_SIZE, verbose=False)
             for result in results:
                 for box in result.boxes:
                     x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-                    # Drop partial crops at tile-interior seams — the adjacent tile sees it whole
-                    if x1 <= _SEAM_MARGIN and tx > 0: continue
-                    if y1 <= _SEAM_MARGIN and ty > 0: continue
-                    if x2 >= tw - _SEAM_MARGIN and tx + tw < fw: continue
-                    if y2 >= th - _SEAM_MARGIN and ty + th < fh: continue
-                    # Drop elongated shapes (tray border, shadows)
-                    w, h = x2 - x1, y2 - y1
-                    if w < 1 or h < 1 or max(w, h) / min(w, h) > MAX_ASPECT_RATIO:
-                        continue
                     cls_id = int(box.cls[0])
                     all_dets.append({
                         "x1": x1 + tx, "y1": y1 + ty,
@@ -227,157 +233,121 @@ def _tile_and_detect_yolo(model, frame_bgr, conf, iou):
 
     boxes  = [[d["x1"], d["y1"], d["x2"] - d["x1"], d["y2"] - d["y1"]] for d in all_dets]
     scores = [d["confidence"] for d in all_dets]
-    indices = cv2.dnn.NMSBoxes(boxes, scores, conf, 0.2)
+    indices = cv2.dnn.NMSBoxes(boxes, scores, conf, YOLO_NMS_IOU)
     if len(indices) == 0:
         return []
     survivors = [all_dets[i] for i in indices.flatten()]
 
-    # Second pass: containment-based dedup — drop any box whose center sits inside
-    # a larger box (catches partial detections that NMS missed due to low IoU)
+    # Soft containment dedup: only suppress when smaller box is mostly inside
+    # the larger (genuine subset), not just adjacent.
     survivors.sort(key=lambda d: -((d["x2"] - d["x1"]) * (d["y2"] - d["y1"])))
     final = []
     for d in survivors:
-        cx = (d["x1"] + d["x2"]) // 2
-        cy = (d["y1"] + d["y2"]) // 2
-        if any(f["x1"] <= cx <= f["x2"] and f["y1"] <= cy <= f["y2"] for f in final):
-            continue
-        final.append(d)
+        d_area = (d["x2"] - d["x1"]) * (d["y2"] - d["y1"])
+        d_cx = (d["x1"] + d["x2"]) // 2
+        d_cy = (d["y1"] + d["y2"]) // 2
+        suppressed = False
+        for f in final:
+            if f["x1"] <= d_cx <= f["x2"] and f["y1"] <= d_cy <= f["y2"]:
+                f_area = (f["x2"] - f["x1"]) * (f["y2"] - f["y1"])
+                if f_area > 0 and d_area < CONTAINMENT_RATIO * f_area:
+                    suppressed = True
+                    break
+        if not suppressed:
+            final.append(d)
     return final
-
-
-def _box_iou(a, b):
-    ix1 = max(a["x1"], b["x1"]); iy1 = max(a["y1"], b["y1"])
-    ix2 = min(a["x2"], b["x2"]); iy2 = min(a["y2"], b["y2"])
-    iw = max(0, ix2 - ix1); ih = max(0, iy2 - iy1)
-    inter = iw * ih
-    if inter == 0:
-        return 0.0
-    aa = (a["x2"] - a["x1"]) * (a["y2"] - a["y1"])
-    bb = (b["x2"] - b["x1"]) * (b["y2"] - b["y1"])
-    union = aa + bb - inter
-    return inter / union if union > 0 else 0.0
-
-
-def _center_inside(small, big):
-    cx = (small["x1"] + small["x2"]) // 2
-    cy = (small["y1"] + small["y2"]) // 2
-    return big["x1"] <= cx <= big["x2"] and big["y1"] <= cy <= big["y2"]
-
-
-def _shape_classify_roi(roi_thresh):
-    """Classify a pre-thresholded ROI by ellipse axis ratio. Returns 'pepper'|'adulterant'|None."""
-    if roi_thresh.size == 0:
-        return None
-    cnts, _ = cv2.findContours(roi_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
-        return None
-    cnt = max(cnts, key=cv2.contourArea)
-    if len(cnt) < 5:
-        return None
-    (_, _), (d1, d2), _ = cv2.fitEllipse(cnt)
-    if max(d1, d2) == 0:
-        return None
-    axis_ratio = min(d1, d2) / max(d1, d2)
-    return "pepper" if axis_ratio >= AXIS_RATIO_THRESH else "adulterant"
-
-
-def find_sample_roi(frame_bgr):
-    """Auto-detect the square/rectangular sample border. Returns (x1,y1,x2,y2) or None."""
-    gray    = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (7, 7), 0)
-    edges   = cv2.Canny(blurred, 30, 100)
-    kernel  = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    edges   = cv2.dilate(edges, kernel, iterations=2)
-
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    fh, fw = frame_bgr.shape[:2]
-    frame_area = fw * fh
-
-    best, best_area = None, 0
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < 0.08 * frame_area or area > 0.92 * frame_area:
-            continue
-        peri  = cv2.arcLength(cnt, True)
-        approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
-        if len(approx) == 4 and area > best_area:
-            x, y, w, h = cv2.boundingRect(approx)
-            if 0.4 < (w / h if h > 0 else 0) < 2.5:
-                best_area = area
-                best = (x, y, x + w, y + h)
-    return best
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Hybrid Detection Engine  (YOLO locates → shape confirms class + fills gaps)
 # ═══════════════════════════════════════════════════════════════════════════
 class HybridDetectionEngine:
-    """YOLO finds seeds; shape overrides class; shape fills in seeds YOLO missed."""
+    """YOLO localizes seeds across the frame; shape classifier overrides
+    YOLO's class only when shape is confidently pepper or adulterant. Shape
+    gap-fill runs on the whole frame to recover seeds YOLO missed."""
 
     def __init__(self):
-        self.yolo     = YOLODetectionEngine()
-        self.shape    = ShapeDetectionEngine()
-        self.last_roi = None   # exposed for drawing in detection loop
+        self.shape = ShapeDetectionEngine()
+        try:
+            self.yolo = YOLODetectionEngine()
+            self._has_yolo = True
+        except FileNotFoundError:
+            self.yolo = None
+            self._has_yolo = False
+
+    @property
+    def engine_label(self):
+        return "YOLO + Shape" if self._has_yolo else "Shape only"
 
     def detect(self, frame_bgr, **_kwargs):
-        # 1. Scan whole frame — no auto-ROI restriction
-        roi = None
-        self.last_roi = None
+        if not self._has_yolo:
+            dets = self.shape.detect(frame_bgr)
+            for d in dets:
+                if d["class_name"] == "ambiguous":
+                    d["class_name"] = "adulterant"
+                    d["class_id"] = CLASS_IDS["adulterant"]
+            return dets
 
-        # 2. YOLO locates seeds
+        # 1. YOLO finds seeds across the whole frame
         yolo_dets = self.yolo.detect(frame_bgr)
 
-        # 3. Build threshold image once (shared by shape steps)
-        gray    = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        _, thresh = cv2.threshold(blurred, 0, 255,
-                                  cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-
-        # 4. Shape-confirm each YOLO detection; filter to ROI (or edge margin if no ROI)
-        fh, fw = frame_bgr.shape[:2]
-        em_x = int(fw * EDGE_MARGIN_FRAC)
-        em_y = int(fh * EDGE_MARGIN_FRAC)
-
-        confirmed = []
+        # 2. Shape-classify each YOLO crop; respect shape only when confident
         for det in yolo_dets:
-            cx = (det["x1"] + det["x2"]) // 2
-            cy = (det["y1"] + det["y2"]) // 2
-            if roi:
-                if not (roi[0] <= cx <= roi[2] and roi[1] <= cy <= roi[3]):
-                    continue
-            else:
-                # No tray detected — drop dets too close to frame edges (likely background)
-                if cx < em_x or cx > fw - em_x or cy < em_y or cy > fh - em_y:
-                    continue
-            crop     = thresh[det["y1"]:det["y2"], det["x1"]:det["x2"]]
-            shape_cls = _shape_classify_roi(crop)
-            cls_name  = shape_cls if shape_cls else det["class_name"]
-            confirmed.append({
-                **det,
-                "class_name": cls_name,
-                "class_id":   CLASS_IDS.get(cls_name, det["class_id"]),
-            })
+            shape_cls = self._classify_crop(frame_bgr[det["y1"]:det["y2"],
+                                                      det["x1"]:det["x2"]])
+            if shape_cls in ("pepper", "adulterant"):
+                det["class_name"] = shape_cls
+                det["class_id"] = CLASS_IDS[shape_cls]
+            # else: ambiguous → keep YOLO's class
 
-        # 5. Shape gap-fill — only when ROI is detected (avoids dark-border artifacts)
-        if roi:
-            rx1, ry1, rx2, ry2 = roi
-            shape_raw = self.shape.detect(frame_bgr[ry1:ry2, rx1:rx2])
-            shape_dets = [{**d, "x1": d["x1"]+rx1, "x2": d["x2"]+rx1,
-                                 "y1": d["y1"]+ry1, "y2": d["y2"]+ry1}
-                          for d in shape_raw]
-            for sd in shape_dets:
-                # Strict dedup: skip if shape-det overlaps OR is contained by any confirmed box
-                if any(_box_iou(sd, d) > DEDUP_IOU_THRESH or
-                       _center_inside(sd, d) or _center_inside(d, sd)
-                       for d in confirmed):
-                    continue
-                confirmed.append(sd)
+        # 3. Shape gap-fill on whole frame — add anything YOLO missed
+        for sd in self.shape.detect(frame_bgr):
+            cx = (sd["x1"] + sd["x2"]) // 2
+            cy = (sd["y1"] + sd["y2"]) // 2
+            if any(yd["x1"] <= cx <= yd["x2"] and yd["y1"] <= cy <= yd["y2"]
+                   for yd in yolo_dets):
+                continue
+            if sd["class_name"] == "ambiguous":
+                sd["class_name"] = "adulterant"
+                sd["class_id"] = CLASS_IDS["adulterant"]
+            yolo_dets.append(sd)
+        return yolo_dets
 
-        return confirmed
+    @staticmethod
+    def _classify_crop(crop_bgr):
+        """Classify a single YOLO crop by ellipse axis ratio + circularity.
+        Returns 'pepper'|'adulterant' for confident cases, None otherwise."""
+        if crop_bgr.size == 0:
+            return None
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 0, 255,
+                                  cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return None
+        cnt = max(cnts, key=cv2.contourArea)
+        if len(cnt) < 5:
+            return None
+        area = cv2.contourArea(cnt)
+        peri = cv2.arcLength(cnt, True)
+        if area == 0 or peri == 0:
+            return None
+        circularity = 4.0 * np.pi * area / (peri * peri)
+        (_, _), (d1, d2), _ = cv2.fitEllipse(cnt)
+        if max(d1, d2) == 0:
+            return None
+        axis_ratio = min(d1, d2) / max(d1, d2)
+        if axis_ratio >= AXIS_RATIO_PEPPER and circularity >= CIRCULARITY_PEPPER:
+            return "pepper"
+        if axis_ratio <= AXIS_RATIO_ADULTERANT or circularity <= CIRCULARITY_ADULTERANT:
+            return "adulterant"
+        return None  # ambiguous → caller keeps YOLO's class
 
     def reload(self):
         """Reload YOLO weights after fine-tuning."""
-        self.yolo = YOLODetectionEngine()
+        if self._has_yolo:
+            self.yolo = YOLODetectionEngine()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -494,13 +464,8 @@ class DetectorApp:
         # Fine-tuning state
         self._finetuning = False
 
-        # Try hybrid (YOLO + shape), fall back to shape-only if model absent
-        try:
-            self.engine = HybridDetectionEngine()
-            self._engine_label = "YOLO + Shape"
-        except FileNotFoundError:
-            self.engine = ShapeDetectionEngine()
-            self._engine_label = "Shape only"
+        self.engine = HybridDetectionEngine()
+        self._engine_label = self.engine.engine_label
 
         # Build UI
         self._build_status_bar()
