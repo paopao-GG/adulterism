@@ -65,10 +65,10 @@ MAX_CONTOUR_AREA      = 16000  # px² (≈ 143 px disc)
 WATERSHED_DIST_THRESH = 4      # px — min dist from edge to count as seed center
 
 # Shape classifier — clear-cut bands; anything between defers to YOLO's class
-AXIS_RATIO_PEPPER       = 0.80
-AXIS_RATIO_ADULTERANT   = 0.65
+AXIS_RATIO_PEPPER       = 0.75
+AXIS_RATIO_ADULTERANT   = 0.70
 CIRCULARITY_PEPPER      = 0.78
-CIRCULARITY_ADULTERANT  = 0.65
+CIRCULARITY_ADULTERANT  = 0.50
 
 # YOLO
 YOLO_CONF             = 0.15
