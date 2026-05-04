@@ -91,7 +91,9 @@ CLASS_IDS = {"adulterant": 0, "pepper": 1}
 # Canvas / correction constants
 # ---------------------------------------------------------------------------
 CANVAS_W, CANVAS_H = 640, 480
-CANVAS_Y_OFFSET = (CANVAS_H - DETECTION_RESOLUTION[1] * CANVAS_W // DETECTION_RESOLUTION[0]) // 2
+CANVAS_SCALE    = min(CANVAS_W / DETECTION_RESOLUTION[0], CANVAS_H / DETECTION_RESOLUTION[1])
+CANVAS_X_OFFSET = (CANVAS_W - int(DETECTION_RESOLUTION[0] * CANVAS_SCALE)) // 2
+CANVAS_Y_OFFSET = (CANVAS_H - int(DETECTION_RESOLUTION[1] * CANVAS_SCALE)) // 2
 
 # ---------------------------------------------------------------------------
 # UI colors
@@ -856,17 +858,17 @@ class DetectorApp:
     def _canvas_to_frame(self, cx, cy):
         """Convert canvas pixel coords to detection frame pixel coords."""
         fw, fh = DETECTION_RESOLUTION
-        fx = max(0, min(fw - 1, int(cx)))
-        fy = max(0, min(fh - 1, int(cy - CANVAS_Y_OFFSET)))
+        fx = max(0, min(fw - 1, int((cx - CANVAS_X_OFFSET) / CANVAS_SCALE)))
+        fy = max(0, min(fh - 1, int((cy - CANVAS_Y_OFFSET) / CANVAS_SCALE)))
         return fx, fy
 
     def _hit_test(self, cx, cy):
         """Return index of correction box that contains canvas point (cx, cy), or None."""
         for i, b in enumerate(self._correction_boxes):
-            bx1 = b["x1"] - 4
-            by1 = b["y1"] + CANVAS_Y_OFFSET - 4
-            bx2 = b["x2"] + 4
-            by2 = b["y2"] + CANVAS_Y_OFFSET + 4
+            bx1 = int(b["x1"] * CANVAS_SCALE) + CANVAS_X_OFFSET - 4
+            by1 = int(b["y1"] * CANVAS_SCALE) + CANVAS_Y_OFFSET - 4
+            bx2 = int(b["x2"] * CANVAS_SCALE) + CANVAS_X_OFFSET + 4
+            by2 = int(b["y2"] * CANVAS_SCALE) + CANVAS_Y_OFFSET + 4
             if bx1 <= cx <= bx2 and by1 <= cy <= by2:
                 return i
         return None
