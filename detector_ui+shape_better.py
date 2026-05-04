@@ -14,8 +14,9 @@ Usage:
 """
 
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, messagebox
 import threading
+import traceback
 import queue
 import time
 import shutil
@@ -65,18 +66,20 @@ MAX_CONTOUR_AREA      = 16000  # px² (≈ 143 px disc)
 WATERSHED_DIST_THRESH = 4      # px — min dist from edge to count as seed center
 
 # Shape classifier — clear-cut bands; anything between defers to YOLO's class
-AXIS_RATIO_PEPPER       = 0.75
-AXIS_RATIO_ADULTERANT   = 0.70
-CIRCULARITY_PEPPER      = 0.78
-CIRCULARITY_ADULTERANT  = 0.50
+AXIS_RATIO_PEPPER       = 0.68
+AXIS_RATIO_ADULTERANT   = 0.75
+CIRCULARITY_PEPPER      = 0.85 #
+CIRCULARITY_ADULTERANT  = 0.40
 
 # YOLO
-YOLO_CONF             = 0.15
+YOLO_CONF             = 0.15 # 0.15-0.9
 YOLO_IOU              = 0.5
-YOLO_NMS_IOU          = 0.30  # cross-tile NMS — high enough to keep adjacent seeds
+YOLO_NMS_IOU          = 0.20  # cross-tile NMS — high enough to keep adjacent seeds
 CONTAINMENT_RATIO     = 0.40  # smaller box must be < this fraction of larger to suppress
 
 FINETUNE_MIN_SAMPLES  = 5     # corrections needed before Fine-tune button enables
+FINETUNE_EPOCHS       = 30
+FINETUNE_BTN_LABEL    = "Fine-tune Model"
 
 CLASS_COLORS = {
     "adulterant": (0, 0, 255),   # Red (BGR) - papaya seeds
@@ -436,7 +439,7 @@ class DetectorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("PEPPAH - Adulterant Detector")
-        self.root.geometry("1024x700")
+        self.root.geometry("1024x720")
         self.root.resizable(False, False)
         self.root.configure(bg=BG_DARK)
 
@@ -463,6 +466,7 @@ class DetectorApp:
 
         # Fine-tuning state
         self._finetuning = False
+        self._ft_cancel_event = threading.Event()
 
         self.engine = HybridDetectionEngine()
         self._engine_label = self.engine.engine_label
@@ -625,15 +629,30 @@ class DetectorApp:
         )
 
         btn_row = tk.Frame(stats, bg=BG_DARK)
-        btn_row.pack(fill=tk.X, padx=20, pady=(6, 4))
+        btn_row.pack(fill=tk.X, padx=20, pady=(6, 2))
         self.btn_finetune = tk.Button(
-            btn_row, text="Fine-tune Model",
+            btn_row, text=FINETUNE_BTN_LABEL,
             command=self._start_finetune,
             bg=PURPLE, fg=FG_WHITE, activebackground=PURPLE,
             font=("Helvetica", 11, "bold"),
             state=tk.NORMAL if self._correction_count >= FINETUNE_MIN_SAMPLES else tk.DISABLED,
         )
         self.btn_finetune.pack(fill=tk.X)
+
+        self.ft_progress = ttk.Progressbar(
+            stats, orient="horizontal", mode="determinate",
+            maximum=FINETUNE_EPOCHS, value=0,
+        )
+        self.lbl_ft_epoch = tk.Label(
+            stats, text="", bg=BG_DARK, fg=FG_DIM, font=("Helvetica", 9),
+        )
+        self.btn_cancel_ft = tk.Button(
+            stats, text="Cancel Fine-tune",
+            command=self._cancel_finetune,
+            bg=RED, fg=FG_WHITE, activebackground=RED,
+            font=("Helvetica", 10),
+        )
+        # ft_progress, lbl_ft_epoch, btn_cancel_ft are hidden until training starts
 
         tk.Label(
             stats, text=f"(need ≥{FINETUNE_MIN_SAMPLES} corrections to enable)",
@@ -953,6 +972,7 @@ class DetectorApp:
         lbl_path.write_text("\n".join(lines))
 
         self._correction_count += 1
+        self._split_correction_to_val(img_path, lbl_path)
         self.lbl_corrections.configure(text=str(self._correction_count))
         self._update_finetune_button()
         self.status_var.set(
@@ -962,19 +982,27 @@ class DetectorApp:
         self._exit_correction_mode()
 
     def _ensure_training_structure(self):
-        for subdir in ["images/train", "labels/train"]:
+        for subdir in ["images/train", "labels/train", "images/val", "labels/val"]:
             (TRAINING_DIR / subdir).mkdir(parents=True, exist_ok=True)
         data_yaml = TRAINING_DIR / "data.yaml"
         if not data_yaml.exists():
             data_yaml.write_text(
                 f"path: {TRAINING_DIR}\n"
                 "train: images/train\n"
-                "val: images/train\n"
+                "val: images/val\n"
                 "nc: 2\n"
                 "names:\n"
                 "  0: adulterant\n"
                 "  1: pepper\n"
             )
+
+    def _split_correction_to_val(self, img_path: Path, lbl_path: Path):
+        """Move ~20% of corrections to val set (every 5th by count)."""
+        if self._correction_count % 5 == 0:
+            val_img = TRAINING_DIR / "images" / "val" / img_path.name
+            val_lbl = TRAINING_DIR / "labels" / "val" / lbl_path.name
+            shutil.move(str(img_path), val_img)
+            shutil.move(str(lbl_path), val_lbl)
 
     def _update_finetune_button(self):
         enabled = self._correction_count >= FINETUNE_MIN_SAMPLES and not self._finetuning
@@ -986,53 +1014,131 @@ class DetectorApp:
     def _start_finetune(self):
         if self._finetuning:
             return
+        if not messagebox.askyesno(
+            "Fine-tune Model",
+            f"Train on {self._correction_count} corrections for {FINETUNE_EPOCHS} epochs?\n\n"
+            "This may take 30–60+ minutes on CPU and will replace the current model.\n"
+            "A backup of the current model will be saved automatically.",
+        ):
+            return
         if self.running:
             self._stop_live()
         self._finetuning = True
+        self._ft_cancel_event.clear()
         self.btn_finetune.configure(state=tk.DISABLED, text="Fine-tuning...")
+        self.ft_progress.configure(value=0)
+        self.ft_progress.pack(fill=tk.X, padx=20, pady=(2, 0))
+        self.lbl_ft_epoch.configure(text=f"Epoch 0 / {FINETUNE_EPOCHS}")
+        self.lbl_ft_epoch.pack()
+        self.btn_cancel_ft.configure(state=tk.NORMAL)
+        self.btn_cancel_ft.pack(fill=tk.X, padx=20, pady=(4, 4))
         self.status_var.set(
-            f"Fine-tuning started ({self._correction_count} corrections) — ~10-15 min..."
+            f"Fine-tuning started ({self._correction_count} corrections) — may take 30–60+ min on CPU..."
         )
         threading.Thread(target=self._run_finetune_thread, daemon=True).start()
 
+    def _cancel_finetune(self):
+        self._ft_cancel_event.set()
+        self.btn_cancel_ft.configure(state=tk.DISABLED)
+        self.status_var.set("Cancelling fine-tune — waiting for current epoch to finish...")
+
     def _run_finetune_thread(self):
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_name = f"run_{ts}"
+        error_log = MODEL_DIR / "finetune_run" / "error.log"
         try:
+            # Back up current model before overwriting
+            backup = PT_MODEL_PATH.with_suffix(f".pre-finetune-{ts}.pt")
+            if PT_MODEL_PATH.exists():
+                shutil.copy(PT_MODEL_PATH, backup)
+
             from ultralytics import YOLO
             model = YOLO(str(PT_MODEL_PATH))
+
+            def _on_epoch_end(trainer):
+                epoch = trainer.epoch + 1
+                self.root.after(0, lambda e=epoch: self.ft_progress.configure(value=e))
+                self.root.after(0, lambda e=epoch: self.lbl_ft_epoch.configure(
+                    text=f"Epoch {e} / {FINETUNE_EPOCHS}"
+                ))
+                if self._ft_cancel_event.is_set():
+                    raise KeyboardInterrupt("Fine-tune cancelled by user")
+
+            model.add_callback("on_train_epoch_end", _on_epoch_end)
             model.train(
                 data=str(TRAINING_DIR / "data.yaml"),
-                epochs=30,
+                epochs=FINETUNE_EPOCHS,
                 imgsz=640,
                 freeze=10,
                 batch=4,
                 device="cpu",
                 project=str(MODEL_DIR / "finetune_run"),
-                name="run",
-                exist_ok=True,
+                name=run_name,
+                exist_ok=False,
                 verbose=False,
             )
-            best = MODEL_DIR / "finetune_run" / "run" / "weights" / "best.pt"
+            best = MODEL_DIR / "finetune_run" / run_name / "weights" / "best.pt"
             if best.exists():
-                shutil.copy(best, PT_MODEL_PATH)
-                self.root.after(0, lambda: self.status_var.set(
-                    "Fine-tuning complete — reloading model..."
+                self.root.after(0, lambda: self.lbl_ft_epoch.configure(
+                    text="Evaluating fine-tuned model…"
                 ))
-                if hasattr(self.engine, "reload"):
-                    self.engine.reload()
-                self.root.after(0, lambda: self.status_var.set(
-                    "Fine-tuning complete — model updated! Restart detection to use it."
-                ))
+                ft_map = model.val(
+                    data=str(TRAINING_DIR / "data.yaml"), verbose=False
+                ).box.map50
+
+                if backup.exists():
+                    self.root.after(0, lambda: self.lbl_ft_epoch.configure(
+                        text="Evaluating original model…"
+                    ))
+                    orig_map = YOLO(str(backup)).val(
+                        data=str(TRAINING_DIR / "data.yaml"), verbose=False
+                    ).box.map50
+                else:
+                    orig_map = 0.0
+
+                if ft_map > orig_map:
+                    shutil.copy(best, PT_MODEL_PATH)
+                    def _on_done(fm=ft_map, om=orig_map):
+                        self.status_var.set(
+                            f"Fine-tuning complete — model updated! "
+                            f"mAP50: {fm:.1%} vs original {om:.1%}. "
+                            "Restart detection to apply."
+                        )
+                        if hasattr(self.engine, "reload"):
+                            self.engine.reload()
+                    self.root.after(0, _on_done)
+                else:
+                    def _on_reject(fm=ft_map, om=orig_map):
+                        self.status_var.set(
+                            f"Fine-tuned model rejected — original is better "
+                            f"(mAP50 {om:.1%} vs {fm:.1%}). Original model kept."
+                        )
+                    self.root.after(0, _on_reject)
             else:
                 self.root.after(0, lambda: self.status_var.set(
-                    "Fine-tuning done but best.pt not found — check finetune_run/"
+                    f"Fine-tuning done but best.pt not found — check finetune_run/{run_name}/"
                 ))
+        except KeyboardInterrupt:
+            self.root.after(0, lambda: self.status_var.set("Fine-tune cancelled."))
         except Exception as e:
+            tb = traceback.format_exc()
+            error_log.parent.mkdir(parents=True, exist_ok=True)
+            with error_log.open("a") as f:
+                f.write(f"\n--- {ts} ---\n{tb}\n")
             msg = str(e)
-            self.root.after(0, lambda: self.status_var.set(f"Fine-tuning error: {msg}"))
+            self.root.after(0, lambda: self.status_var.set(
+                f"Fine-tuning error: {msg} (see {error_log.name})"
+            ))
         finally:
-            self._finetuning = False
-            self.root.after(0, self._update_finetune_button)
-            self.root.after(0, lambda: self.btn_finetune.configure(text="Fine-tune Model"))
+            def _reset():
+                self._finetuning = False
+                self.ft_progress.pack_forget()
+                self.lbl_ft_epoch.pack_forget()
+                self.btn_cancel_ft.pack_forget()
+                self.btn_cancel_ft.configure(state=tk.NORMAL)
+                self._update_finetune_button()
+                self.btn_finetune.configure(text=FINETUNE_BTN_LABEL)
+            self.root.after(0, _reset)
 
     # -------------------------------------------------------------------
     # Refresh (restart live camera)
