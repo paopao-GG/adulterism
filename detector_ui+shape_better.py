@@ -441,8 +441,6 @@ class DetectorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("PEPPAH - Adulterant Detector")
-        self.root.geometry("1024x720")
-        self.root.resizable(False, False)
         self.root.configure(bg=BG_DARK)
 
         # Detection state
@@ -862,6 +860,7 @@ class DetectorApp:
         fy = max(0, min(fh - 1, int((cy - CANVAS_Y_OFFSET) / CANVAS_SCALE)))
         return fx, fy
 
+
     def _hit_test(self, cx, cy):
         """Return index of correction box that contains canvas point (cx, cy), or None."""
         for i, b in enumerate(self._correction_boxes):
@@ -1218,8 +1217,9 @@ class DetectorApp:
 # ═══════════════════════════════════════════════════════════════════════════
 def main():
     root = tk.Tk()
+    root.attributes("-fullscreen", True)
     root.lift()
-    root.attributes("-topmost", True)
+    root.attributes("-topmost", True)  # force focus on LXDE/Wayfire (Pi-specific)
     root.after_idle(lambda: root.attributes("-topmost", False))
     app = DetectorApp(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
