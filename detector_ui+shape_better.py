@@ -20,6 +20,7 @@ import traceback
 import queue
 import time
 import shutil
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -72,7 +73,7 @@ CIRCULARITY_PEPPER      = 0.85 #
 CIRCULARITY_ADULTERANT  = 0.40
 
 # YOLO
-YOLO_CONF             = 0.15 # 0.15-0.9
+YOLO_CONF             = 0.40
 YOLO_IOU              = 0.5
 YOLO_NMS_IOU          = 0.20  # cross-tile NMS — high enough to keep adjacent seeds
 CONTAINMENT_RATIO     = 0.40  # smaller box must be < this fraction of larger to suppress
@@ -298,11 +299,15 @@ class HybridDetectionEngine:
 
         # 2. Shape-classify each YOLO crop; respect shape only when confident
         for det in yolo_dets:
-            shape_cls = self._classify_crop(frame_bgr[det["y1"]:det["y2"],
-                                                      det["x1"]:det["x2"]])
+            crop = frame_bgr[det["y1"]:det["y2"], det["x1"]:det["x2"]]
+            shape_cls, tight = self._classify_crop_tight(crop)
             if shape_cls in ("pepper", "adulterant"):
                 det["class_name"] = shape_cls
                 det["class_id"] = CLASS_IDS[shape_cls]
+                if tight is not None:
+                    ox, oy = det["x1"], det["y1"]
+                    det["x1"], det["y1"] = ox + tight[0], oy + tight[1]
+                    det["x2"], det["y2"] = ox + tight[2], oy + tight[3]
             # else: ambiguous → keep YOLO's class
 
         # 3. Shape gap-fill on whole frame — add anything YOLO missed
@@ -319,35 +324,37 @@ class HybridDetectionEngine:
         return yolo_dets
 
     @staticmethod
-    def _classify_crop(crop_bgr):
-        """Classify a single YOLO crop by ellipse axis ratio + circularity.
-        Returns 'pepper'|'adulterant' for confident cases, None otherwise."""
+    def _classify_crop_tight(crop_bgr):
+        """Classify a YOLO crop and return the tight bounding rect of the seed.
+        Returns (class_name|None, (x1,y1,x2,y2)|None) in crop-local coords."""
         if crop_bgr.size == 0:
-            return None
+            return None, None
         gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
         _, thresh = cv2.threshold(gray, 0, 255,
                                   cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
-            return None
+            return None, None
         cnt = max(cnts, key=cv2.contourArea)
         if len(cnt) < 5:
-            return None
+            return None, None
         area = cv2.contourArea(cnt)
         peri = cv2.arcLength(cnt, True)
         if area == 0 or peri == 0:
-            return None
+            return None, None
         circularity = 4.0 * np.pi * area / (peri * peri)
         (_, _), (d1, d2), _ = cv2.fitEllipse(cnt)
         if max(d1, d2) == 0:
-            return None
+            return None, None
         axis_ratio = min(d1, d2) / max(d1, d2)
+        x, y, w, h = cv2.boundingRect(cnt)
+        tight = (x, y, x + w, y + h)
         if axis_ratio >= AXIS_RATIO_PEPPER and circularity >= CIRCULARITY_PEPPER:
-            return "pepper"
+            return "pepper", tight
         if axis_ratio <= AXIS_RATIO_ADULTERANT or circularity <= CIRCULARITY_ADULTERANT:
-            return "adulterant"
-        return None  # ambiguous → caller keeps YOLO's class
+            return "adulterant", tight
+        return None, None  # ambiguous → caller keeps YOLO's class
 
     def reload(self):
         """Reload YOLO weights after fine-tuning."""
@@ -430,7 +437,7 @@ def frame_to_photoimage(frame_bgr):
     h, w = frame_rgb.shape[:2]
     scale = min(CANVAS_W / w, CANVAS_H / h)
     new_w, new_h = int(w * scale), int(h * scale)
-    pil_img = Image.fromarray(frame_rgb).resize((new_w, new_h), Image.NEAREST)
+    pil_img = Image.fromarray(frame_rgb).resize((new_w, new_h), Image.BILINEAR)
     return ImageTk.PhotoImage(image=pil_img), new_w, new_h
 
 
@@ -544,6 +551,20 @@ class DetectorApp:
             font=("Helvetica", 11), width=10, state=tk.DISABLED,
         )
         self.btn_refresh.pack(side=tk.LEFT, padx=5, pady=8)
+
+        self.btn_shutdown = tk.Button(
+            self._normal_controls, text="Shutdown", command=self._shutdown,
+            bg="#660000", fg=FG_WHITE, activebackground="#660000",
+            font=("Helvetica", 11, "bold"), width=10,
+        )
+        self.btn_shutdown.pack(side=tk.RIGHT, padx=(5, 15), pady=8)
+
+        self.btn_exit = tk.Button(
+            self._normal_controls, text="Exit", command=self.on_close,
+            bg=INACTIVE, fg=FG_WHITE, activebackground=INACTIVE,
+            font=("Helvetica", 11, "bold"), width=8,
+        )
+        self.btn_exit.pack(side=tk.RIGHT, padx=5, pady=8)
 
         # --- Correction controls (hidden initially) ---
         self._correction_controls = tk.Frame(bar, bg=BG_BAR)
@@ -1209,6 +1230,26 @@ class DetectorApp:
     def on_close(self):
         if self.running:
             self._stop_live()
+        self.root.destroy()
+
+    def _shutdown(self):
+        if self._finetuning:
+            messagebox.showwarning(
+                "Shutdown blocked",
+                "Fine-tuning is in progress. Cancel it before shutting down.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Shutdown", "Power off the system now?"
+        ):
+            return
+        if self.running:
+            self._stop_live()
+        try:
+            subprocess.Popen(["sudo", "-n", "shutdown", "-h", "now"])
+        except Exception as e:
+            messagebox.showerror("Shutdown failed", str(e))
+            return
         self.root.destroy()
 
 
